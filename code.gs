@@ -9,7 +9,7 @@
  *   列印暫存      產生 PDF 用，每次覆寫，請勿手動編輯
  */
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 
 // ---------- 設定 ----------
 const SCHOOL_TITLE = '臺中市北區立人國小';
