@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <script src="https://cdn.jsdelivr.net/npm/vue@3.4.38/dist/vue.global.prod.js"></script>
+  <style>
+    :root { --c-main:#1d6fb8; --c-ok:#2e7d32; --c-warn:#b26a00; --c-err:#c62828; --c-bg:#f5f7fa; --c-line:#dde3ea; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: "Noto Sans TC","Microsoft JhengHei",sans-serif; background:var(--c-bg); color:#222; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 16px; }
+    h1 { font-size: 1.3rem; margin: 4px 0 12px; }
+    .card { background:#fff; border:1px solid var(--c-line); border-radius:10px; padding:14px; margin-bottom:12px; }
+    .pick { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; }
+    .pick label { display:flex; flex-direction:column; font-size:.85rem; color:#555; gap:4px; }
+    select, input[type=month] { font-size:1rem; padding:6px 8px; border:1px solid #bbb; border-radius:6px; min-width:140px; }
+    .summary { display:flex; flex-wrap:wrap; gap:16px; align-items:center; }
+    .stat b { font-size:1.4rem; color:var(--c-main); }
+    .stat small { color:#666; }
+    .actions { margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; }
+    button { font-size:.95rem; padding:8px 14px; border-radius:6px; border:1px solid var(--c-main); background:#fff; color:var(--c-main); cursor:pointer; }
+    button.primary { background:var(--c-main); color:#fff; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .day { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:8px 4px; border-bottom:1px solid var(--c-line); }
+    .day:last-child { border-bottom:0; }
+    .day .date { width:112px; font-weight:600; }
+    .day.off { color:#888; background:#fafafa; }
+    .day.future { opacity:.5; }
+    .day.missing .date::after { content:" ●"; color:var(--c-warn); }
+    .day .hrs { margin-left:auto; width:60px; text-align:right; color:var(--c-main); font-weight:600; }
+    .chip { display:inline-flex; align-items:center; gap:4px; border:1px solid #bbb; border-radius:16px; padding:4px 10px; font-size:.9rem; cursor:pointer; user-select:none; background:#fff; }
+    .chip input { margin:0; }
+    .chip.on { border-color:var(--c-main); background:#e7f1fb; color:var(--c-main); }
+    .chip.none.on { border-color:#777; background:#eee; color:#333; }
+    .chip.disabled { cursor:not-allowed; }
+    .msg { padding:10px 12px; border-radius:6px; margin-bottom:12px; }
+    .msg.ok { background:#e8f5e9; color:var(--c-ok); }
+    .msg.err { background:#ffebee; color:var(--c-err); }
+    .msg.info { background:#e3f2fd; color:var(--c-main); }
+    .hint { font-size:.85rem; color:#666; }
+    .loading { text-align:center; padding:30px; color:#666; }
+    @media (max-width:560px) { .day .date { width:100%; } .day .hrs { width:auto; } .actions { margin-left:0; } }
+  </style>
+</head>
+<body>
+<div id="app" class="wrap">
+  <h1>行政人員延長服務時數登記</h1>
+
+  <div v-if="msg" :class="['msg', msg.type]">{{ msg.text }}</div>
+
+  <div class="card pick">
+    <label>處室
+      <select v-model="dept" @change="onDeptChange" :disabled="busy">
+        <option value="">請選擇</option>
+        <option v-for="d in deptNames" :key="d" :value="d">{{ d }}</option>
+      </select>
+    </label>
+    <label>姓名
+      <select v-model="name" @change="load" :disabled="busy || !dept">
+        <option value="">請選擇</option>
+        <option v-for="p in people" :key="p.name" :value="p.name">{{ p.title }} {{ p.name }}</option>
+      </select>
+    </label>
+    <label>月份
+      <input type="month" v-model="ym" :max="thisMonth" @change="load" :disabled="busy">
+    </label>
+    <span class="hint" v-if="boot">每個時段 {{ boot.slotHours }} 小時；月合計未滿 1 小時不計。<span style="color:var(--c-warn)">●</span> 表示該上班日尚未勾選。</span>
+  </div>
+
+  <div v-if="busy && !month" class="loading">載入中…</div>
+
+  <template v-if="month">
+    <div class="card summary">
+      <div class="stat"><small>計入時數</small><br><b>{{ totals.credited }}</b> 小時</div>
+      <div class="stat"><small>原始時數</small><br>{{ totals.raw }} 小時</div>
+      <div class="stat"><small>已填上班日</small><br>{{ totals.filledDays }} / {{ pastWorkingDays }}</div>
+      <div class="actions">
+        <button @click="markRestNone" :disabled="busy || missing.length === 0">其餘未填日標為未延長</button>
+        <button @click="save" :disabled="busy || !dirty">{{ dirty ? '儲存' : '已儲存' }}</button>
+        <button class="primary" @click="generate" :disabled="busy">產生本月登記表</button>
+      </div>
+      <div class="hint" style="width:100%" v-if="month.lastReport">
+        上次產生：{{ month.lastReport.at }}，計入 {{ month.lastReport.credited }} 小時，寄送：{{ month.lastReport.emailedTo }}
+      </div>
+    </div>
+
+    <div class="card">
+      <div v-for="d in days" :key="d.date"
+           :class="['day', { off: !d.working, future: d.working && isFuture(d), missing: isMissing(d) }]">
+        <span class="date">{{ d.day }} 日（{{ d.weekday }}）</span>
+        <template v-if="d.working">
+          <label v-for="(s, k) in boot.slots" :key="k"
+                 :class="['chip', { on: d.slots[k], disabled: isFuture(d) }]">
+            <input type="checkbox" :checked="d.slots[k]" :disabled="isFuture(d) || busy" @change="toggleSlot(d, k)">{{ s }}
+          </label>
+          <label :class="['chip', 'none', { on: d.none, disabled: isFuture(d) }]">
+            <input type="checkbox" :checked="d.none" :disabled="isFuture(d) || busy" @change="toggleNone(d)">本日未延長服務
+          </label>
+          <span class="hrs">{{ hours(d) ? hours(d) + ' 小時' : '' }}</span>
+        </template>
+        <span v-else>{{ d.label }}</span>
+      </div>
+    </div>
+  </template>
+</div>
+
+<script>
+const call = (fn, ...args) => new Promise((resolve, reject) => {
+  google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+});
+const store = {
+  get(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 無痕模式 */ } },
+};
+
+Vue.createApp({
+  data() {
+    return { boot: null, dept: '', name: '', ym: '', thisMonth: '', month: null, days: [], dirty: false, busy: false, msg: null };
+  },
+  computed: {
+    deptNames() { return this.boot ? Object.keys(this.boot.departments) : []; },
+    people() { return this.boot && this.dept ? this.boot.departments[this.dept] || [] : []; },
+    totals() {
+      let raw = 0; let filled = 0;
+      this.days.forEach((d) => {
+        if (!d.working) return;
+        const h = this.hours(d);
+        raw += h;
+        if (h > 0 || d.none) filled++;
+      });
+      return { raw, credited: Math.floor(raw + 1e-9), filledDays: filled };
+    },
+    pastWorkingDays() { return this.days.filter((d) => d.working && !this.isFuture(d)).length; },
+    missing() { return this.days.filter((d) => this.isMissing(d)); },
+  },
+  methods: {
+    hours(d) { return d.slots.filter(Boolean).length * this.boot.slotHours; },
+    isFuture(d) { return d.date > this.boot.today; },
+    isMissing(d) { return d.working && !this.isFuture(d) && !d.none && !d.slots.some(Boolean); },
+    toggleSlot(d, k) { d.slots[k] = !d.slots[k]; if (d.slots[k]) d.none = false; this.dirty = true; },
+    toggleNone(d) { d.none = !d.none; if (d.none) d.slots = [false, false, false]; this.dirty = true; },
+    markRestNone() { this.missing.forEach((d) => { d.none = true; }); this.dirty = true; },
+    confirmDiscard() { return !this.dirty || confirm('有尚未儲存的勾選，確定要放棄嗎？'); },
+    onDeptChange() {
+      if (this.month && !this.confirmDiscard()) { this.dept = this.month.person.dept; return; }
+      this.name = ''; this.month = null; this.days = []; this.dirty = false;
+    },
+    applyMonth(m) {
+      this.month = m;
+      this.days = m.days.map((d) => ({ ...d, slots: d.slots.slice() }));
+      this.dirty = false;
+    },
+    fail(e) { this.msg = { type: 'err', text: (e && e.message) || String(e) }; },
+    async load() {
+      if (!this.dept || !this.name || !this.ym) return;
+      if (this.month && !this.confirmDiscard()) {
+        // 取消：選單回到目前顯示的人與月份
+        this.dept = this.month.person.dept; this.name = this.month.person.name; this.ym = this.month.ym;
+        return;
+      }
+      store.set('ot.dept', this.dept); store.set('ot.name', this.name);
+      this.busy = true; this.msg = null; this.month = null;
+      try { this.applyMonth(await call('apiGetMonth', this.dept, this.name, this.ym)); }
+      catch (e) { this.fail(e); }
+      finally { this.busy = false; }
+    },
+    payload() {
+      return {
+        dept: this.dept, name: this.name, ym: this.ym,
+        days: this.days.filter((d) => d.working).map((d) => ({ date: d.date, slots: d.slots, none: d.none })),
+      };
+    },
+    async save(quiet) {
+      this.busy = true;
+      try {
+        this.applyMonth(await call('apiSaveMonth', this.payload()));
+        if (quiet !== true) this.msg = { type: 'ok', text: '已儲存。' };
+        return true;
+      } catch (e) { this.fail(e); return false; }
+      finally { this.busy = false; }
+    },
+    async generate() {
+      if (this.dirty && !(await this.save(true))) return;
+      const miss = this.missing.length;
+      const text = (miss ? '還有 ' + miss + ' 個上班日沒有勾選。\n' : '') +
+        '確定產生 ' + this.ym + ' 的登記表？\n（計入 ' + this.totals.credited + ' 小時，會同時寄一份給人事主任）';
+      if (!confirm(text)) return;
+      this.busy = true; this.msg = { type: 'info', text: '產生中，約需 10～20 秒…' };
+      try {
+        const r = await call('apiGenerateReport', this.dept, this.name, this.ym);
+        const bytes = Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        const a = document.createElement('a');
+        a.href = url; a.download = r.fileName; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        this.msg = { type: 'ok', text: '已下載「' + r.fileName + '」。' +
+          (r.emailedTo ? '已寄送給人事主任。' : '（尚未設定人事主任 Email，這次沒有寄信。）') +
+          '請列印、簽名，經單位主管核章後送人事室。' };
+        this.applyMonth(await call('apiGetMonth', this.dept, this.name, this.ym));
+      } catch (e) { this.fail(e); }
+      finally { this.busy = false; }
+    },
+  },
+  async mounted() {
+    window.addEventListener('beforeunload', (ev) => { if (this.dirty) { ev.preventDefault(); ev.returnValue = ''; } });
+    this.busy = true;
+    try {
+      this.boot = await call('apiBootstrap');
+      this.thisMonth = this.boot.today.slice(0, 7);
+      this.ym = this.thisMonth;
+      const d = store.get('ot.dept'); const n = store.get('ot.name');
+      if (d && this.boot.departments[d]) {
+        this.dept = d;
+        if (this.boot.departments[d].some((p) => p.name === n)) this.name = n;
+      }
+    } catch (e) { this.fail(e); }
+    finally { this.busy = false; }
+    if (this.name) this.load();
+  },
+}).mount('#app');
+</script>
+</body>
+</html>
