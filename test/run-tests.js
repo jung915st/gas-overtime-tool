@@ -39,6 +39,7 @@ class Range {
     return rangeProxy(this);
   }
   getValue() { return this.sheet.get(this.r, this.c); }
+  setValue(v) { this.sheet.set(this.r, this.c, v); return rangeProxy(this); }
   sort(col) {
     const rows = this.getValues();
     const k = col - this.c;
@@ -81,6 +82,7 @@ function makeEnv(today) {
     getId: () => 'SSID',
   };
   const props = {};
+  const session = { user: '', owner: 'admin@school.tw' };
   const fmt = (d, tz, pattern) => {
     assert.strictEqual(tz, 'Asia/Taipei');
     const t = new Date(d.getTime() + 8 * 3600 * 1000);
@@ -106,12 +108,25 @@ function makeEnv(today) {
       getRootFolder: () => ({ createFolder: () => folder }),
     },
     HtmlService: {},
+    Session: {
+      getActiveUser: () => ({ getEmail: () => session.user }),
+      getEffectiveUser: () => ({ getEmail: () => session.owner }),
+    },
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(dir, 'code.gs'), 'utf8'), ctx, { filename: 'code.gs' });
   ctx.todayStr_ = () => today;
   ctx.setupSheets_();
-  return { ctx, sheets, props };
+  // 每人一個帳號：p2@school.tw、p3@…（列號），大小寫混雜測試正規化
+  const roster = sheets['人員名單'];
+  for (let r = 2; r <= roster.getLastRow(); r++) roster.set(r, 5, (r === 2 ? ' P2@School.tw ' : 'p' + r + '@school.tw'));
+  /** 以名單上某人的帳號登入；傳 Email 則直接用該帳號 */
+  const as = (who) => {
+    if (who.includes('@')) { session.user = who; return; }
+    for (let r = 2; r <= roster.getLastRow(); r++) if (roster.get(r, 3) === who) { session.user = 'p' + r + '@school.tw'; return; }
+    throw new Error('no such person ' + who);
+  };
+  return { ctx, sheets, props, session, as };
 }
 
 // ---------- tests ----------
@@ -179,30 +194,99 @@ test('更新行事曆：刪舊範本、補官方假日、保留自訂', () => {
   assert.strictEqual(plain(ctx.syncCalendar_()).added, 0); // 重複執行不會重複新增
 });
 
-test('初始化：21 人、五處室，不重複填入', () => {
-  const { ctx } = makeEnv('2027-03-31');
-  const boot = plain(ctx.apiBootstrap());
-  assert.deepStrictEqual(Object.keys(boot.departments), ['教務處', '學務處', '總務處', '輔導室', '幼兒園']);
-  const total = Object.values(boot.departments).reduce((s, a) => s + a.length, 0);
-  assert.strictEqual(total, 21);
-  assert.ok(boot.departments['學務處'].some((p) => p.title === '護理師' && p.name === '護理師（待填）'));
-  assert.ok(boot.departments['總務處'].some((p) => p.title === '幹事' && p.name === '幹事（待填）'));
-  assert.ok(boot.departments['教務處'].some((p) => p.title === '資訊組長'));
-  assert.ok(boot.departments['教務處'].some((p) => p.title === '設備組長'));
+test('初始化：21 人、五處室，不重複填入，新增帳號欄', () => {
+  const { ctx, sheets } = makeEnv('2027-03-31');
+  const names = ctx.readRoster_().map((p) => p.dept);
+  assert.strictEqual(names.length, 21);
+  assert.deepStrictEqual([...new Set(names)], ['教務處', '學務處', '總務處', '輔導室', '幼兒園']);
+  assert.ok(ctx.readRoster_().some((p) => p.title === '護理師' && p.name === '護理師（待填）'));
+  assert.ok(ctx.readRoster_().some((p) => p.title === '幹事' && p.dept === '總務處'));
+  assert.strictEqual(sheets['人員名單'].get(1, 5), '帳號');
+  // 舊版只有四欄標題：重新初始化會補上「帳號」
+  sheets['人員名單'].set(1, 5, '');
   ctx.setupSheets_();
+  assert.strictEqual(sheets['人員名單'].get(1, 5), '帳號');
   assert.strictEqual(ctx.readRoster_().length, 21);
 });
 
-test('停用的人不出現在下拉選單，也不能存', () => {
-  const { ctx, sheets } = makeEnv('2027-03-31');
-  sheets['人員名單'].set(2, 4, '停用'); // 教務主任
-  const boot = plain(ctx.apiBootstrap());
-  assert.ok(!boot.departments['教務處'].some((p) => p.name === '教務主任（待填）'));
-  assert.throws(() => ctx.apiGetMonth('教務處', '教務主任（待填）', '2027-03'), /找不到/);
+test('登入身分：帳號對應本人、人事主任可檢視、其他人被拒', () => {
+  const { ctx, sheets, props, as } = makeEnv('2027-03-31');
+  // Email 不分大小寫、去空白
+  as('p2@school.tw');
+  let boot = plain(ctx.apiBootstrap());
+  assert.deepStrictEqual(boot.me, { dept: '教務處', title: '教務主任', name: '教務主任（待填）' });
+  assert.strictEqual(boot.viewer, false);
+  assert.ok(!('departments' in boot));
+  assert.ok(!JSON.stringify(boot).includes('p3@'), '不外流其他人的帳號');
+  // 不帶參數 = 自己
+  assert.strictEqual(plain(ctx.apiGetMonth('', '', '2027-03')).person.name, '教務主任（待填）');
+  assert.strictEqual(plain(ctx.apiGetMonth('', '', '2027-03')).editable, true);
+  // 不能看別人、不能存別人、不能替別人產生月表、不能看總表
+  assert.throws(() => ctx.apiGetMonth('教務處', '教學組長（待填）', '2027-03'), /只能查看自己/);
+  assert.throws(() => ctx.apiSaveMonth({ dept: '教務處', name: '教學組長（待填）', ym: '2027-03', days: [] }), /只能登記自己/);
+  assert.throws(() => ctx.apiGenerateReport('教務處', '教學組長（待填）', '2027-03'), /只能登記自己/);
+  assert.throws(() => ctx.apiSummary('2027-03'), /只有人事主任/);
+
+  // 不在名單的帳號
+  as('stranger@school.tw');
+  boot = plain(ctx.apiBootstrap());
+  assert.strictEqual(boot.me, null);
+  assert.throws(() => ctx.apiSaveMonth({ ym: '2027-03', days: [] }), /不在人員名單/);
+  assert.throws(() => ctx.apiGetMonth('', '', '2027-03'), /不在人員名單/);
+
+  // 人事主任（不在名單）：可看所有人、唯讀
+  props.PERSONNEL_EMAIL = 'HR@school.tw';
+  as('hr@school.tw');
+  boot = plain(ctx.apiBootstrap());
+  assert.strictEqual(boot.viewer, true);
+  assert.strictEqual(boot.me, null);
+  const other = plain(ctx.apiGetMonth('教務處', '教學組長（待填）', '2027-03'));
+  assert.strictEqual(other.editable, false);
+  assert.throws(() => ctx.apiSaveMonth({ dept: '教務處', name: '教學組長（待填）', ym: '2027-03', days: [] }), /不在人員名單/);
+
+  // 部署者與 VIEWER_EMAILS 也能檢視
+  as('admin@school.tw');
+  assert.strictEqual(plain(ctx.apiBootstrap()).viewer, true);
+  props.VIEWER_EMAILS = 'a@school.tw, b@school.tw';
+  as('b@school.tw');
+  assert.strictEqual(plain(ctx.apiBootstrap()).viewer, true);
+
+  // 同一帳號對應兩人 → 拒絕
+  sheets['人員名單'].set(3, 5, 'p2@school.tw');
+  as('p2@school.tw');
+  assert.throws(() => ctx.apiBootstrap(), /對應到多人/);
+
+  // 停用的人不能登入登記
+  sheets['人員名單'].set(3, 5, 'p3@school.tw');
+  sheets['人員名單'].set(2, 4, '停用');
+  assert.strictEqual(plain(ctx.apiBootstrap()).me, null);
+  assert.throws(() => ctx.apiSaveMonth({ ym: '2027-03', days: [] }), /不在人員名單/);
+});
+
+test('人事主任總表：每人月合計、未填帳號、已產生月表', () => {
+  const { ctx, props, as } = makeEnv('2027-03-10');
+  as('資訊組長（待填）');
+  ctx.apiSaveMonth({ ym: '2027-03', days: [
+    { date: '2027-03-02', slots: [true, true, true] }, { date: '2027-03-03', slots: [false, false, true] },
+  ] });
+  ctx.apiGenerateReport('', '', '2027-03');
+  as('事務組長（待填）');
+  ctx.apiSaveMonth({ ym: '2027-03', days: [{ date: '2027-03-04', none: true }] });
+  props.PERSONNEL_EMAIL = 'hr@school.tw';
+  as('hr@school.tw');
+  const sum = plain(ctx.apiSummary('2027-03'));
+  assert.strictEqual(sum.people.length, 21);
+  const it = sum.people.find((p) => p.name === '資訊組長（待填）');
+  assert.deepStrictEqual([it.raw, it.credited, it.filledDays, it.pastWorkingDays, it.hasAccount], [2, 2, 2, 7, true]);
+  assert.ok(it.reportAt);
+  const ga = sum.people.find((p) => p.name === '事務組長（待填）');
+  assert.deepStrictEqual([ga.raw, ga.credited, ga.filledDays, ga.reportAt], [0, 0, 1, '']);
+  assert.ok(!JSON.stringify(sum).includes('@'), '總表不含帳號');
 });
 
 test('儲存、更新、清除與合計', () => {
-  const { ctx, sheets } = makeEnv('2027-03-10');
+  const { ctx, sheets, as } = makeEnv('2027-03-10');
+  as('資訊組長（待填）');
   const save = (days) => plain(ctx.apiSaveMonth({ dept: '教務處', name: '資訊組長（待填）', ym: '2027-03', days }));
   let m = save([
     { date: '2027-03-02', slots: [true, true, true], none: false },
@@ -226,20 +310,23 @@ test('儲存、更新、清除與合計', () => {
   assert.deepStrictEqual(d3.slots, [true, false, true]);
 
   // 別人的資料互不影響
-  ctx.apiSaveMonth({ dept: '總務處', name: '事務組長（待填）', ym: '2027-03', days: [{ date: '2027-03-02', slots: [true, false, false] }] });
-  assert.strictEqual(plain(ctx.apiGetMonth('教務處', '資訊組長（待填）', '2027-03')).totals.raw, 2.5);
-  assert.strictEqual(plain(ctx.apiGetMonth('總務處', '事務組長（待填）', '2027-03')).totals.raw, 0.5);
+  as('事務組長（待填）');
+  ctx.apiSaveMonth({ ym: '2027-03', days: [{ date: '2027-03-02', slots: [true, false, false] }] });
+  assert.strictEqual(plain(ctx.apiGetMonth('', '', '2027-03')).totals.raw, 0.5);
+  as('資訊組長（待填）');
+  assert.strictEqual(plain(ctx.apiGetMonth('', '', '2027-03')).totals.raw, 2.5);
 });
 
 test('拒絕：假日、未來日期、時段與未延長同時勾、跨月', () => {
-  const { ctx } = makeEnv('2027-03-10');
+  const { ctx, as } = makeEnv('2027-03-10');
+  as('訓育組長（待填）');
   const save = (day) => () => ctx.apiSaveMonth({ dept: '學務處', name: '訓育組長（待填）', ym: '2027-03', days: [day] });
   assert.throws(save({ date: '2027-03-01', slots: [true, false, false] }), /和平紀念日補假/);
   assert.throws(save({ date: '2027-03-06', slots: [true, false, false] }), /例假日/);
   assert.throws(save({ date: '2027-03-11', slots: [true, false, false] }), /還沒到/);
   assert.throws(save({ date: '2027-03-09', slots: [true, false, false], none: true }), /不能同時/);
   assert.throws(save({ date: '2027-04-01', slots: [true, false, false] }), /不在/);
-  assert.throws(() => ctx.apiSaveMonth({ dept: '學務處', name: '不存在', ym: '2027-03', days: [] }), /找不到/);
+  assert.throws(() => ctx.apiSaveMonth({ dept: '學務處', name: '不存在', ym: '2027-03', days: [] }), /只能登記自己/);
   // 未來日期全空白可以（網頁會送整個月）
   ctx.apiSaveMonth({ dept: '學務處', name: '訓育組長（待填）', ym: '2027-03', days: [{ date: '2027-03-20', slots: [false, false, false] }] });
 });
@@ -267,7 +354,8 @@ test('月表版面：連續假日合併、合計列、勾選符號', () => {
 });
 
 test('產生月表：PDF 匯出、存檔、寄信、紀錄', () => {
-  const { ctx, sheets, props } = makeEnv('2027-03-31');
+  const { ctx, sheets, props, as } = makeEnv('2027-03-31');
+  as('教保組長（待填）');
   ctx.apiSaveMonth({ dept: '幼兒園', name: '教保組長（待填）', ym: '2027-03', days: [
     { date: '2027-03-02', slots: [true, true, true] }, { date: '2027-03-03', slots: [true, false, false] },
   ] });

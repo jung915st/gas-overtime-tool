@@ -39,42 +39,73 @@
     .msg.info { background:#e3f2fd; color:var(--c-main); }
     .hint { font-size:.85rem; color:#666; }
     .loading { text-align:center; padding:30px; color:#666; }
+    .who { font-size:.9rem; color:#555; margin:-6px 0 12px; }
+    .tabs { display:flex; gap:6px; margin-bottom:12px; }
+    .tabs button.on { background:var(--c-main); color:#fff; }
+    table.sum { width:100%; border-collapse:collapse; font-size:.95rem; }
+    table.sum th, table.sum td { padding:7px 6px; border-bottom:1px solid var(--c-line); text-align:left; }
+    table.sum td.n { text-align:right; }
+    table.sum tbody tr { cursor:pointer; }
+    table.sum tbody tr:hover { background:#f0f6fc; }
+    .warn { color:var(--c-warn); }
+    .ro { font-size:.85rem; color:#fff; background:#777; border-radius:4px; padding:2px 6px; margin-left:6px; }
     @media (max-width:560px) { .day .date { width:100%; } .day .hrs { width:auto; } .actions { margin-left:0; } }
   </style>
 </head>
 <body>
 <div id="app" class="wrap">
   <h1>行政人員延長服務時數登記</h1>
+  <div class="who" v-if="boot">登入帳號：{{ boot.email }}<span v-if="boot.me">（{{ boot.me.dept }} {{ boot.me.title }} {{ boot.me.name }}）</span></div>
 
   <div v-if="msg" :class="['msg', msg.type]">{{ msg.text }}</div>
 
-  <div class="card pick">
-    <label>處室
-      <select v-model="dept" @change="onDeptChange" :disabled="busy">
-        <option value="">請選擇</option>
-        <option v-for="d in deptNames" :key="d" :value="d">{{ d }}</option>
-      </select>
-    </label>
-    <label>姓名
-      <select v-model="name" @change="load" :disabled="busy || !dept">
-        <option value="">請選擇</option>
-        <option v-for="p in people" :key="p.name" :value="p.name">{{ p.title }} {{ p.name }}</option>
-      </select>
-    </label>
-    <label>月份
-      <input type="month" v-model="ym" :max="thisMonth" @change="load" :disabled="busy">
-    </label>
-    <span class="hint" v-if="boot">每個時段 {{ boot.slotHours }} 小時；月合計未滿 1 小時不計。<span style="color:var(--c-warn)">●</span> 表示該上班日尚未勾選。</span>
+  <div v-if="boot && !boot.me && !boot.viewer" class="card">
+    你的帳號 <b>{{ boot.email }}</b> 不在人員名單中，無法登記。請洽人事室在「人員名單」填入你的學校帳號。
   </div>
 
-  <div v-if="busy && !month" class="loading">載入中…</div>
+  <div class="tabs" v-if="boot && boot.viewer">
+    <button v-if="boot.me" :class="{ on: tab === 'mine' }" @click="switchTab('mine')" :disabled="busy">我的登記</button>
+    <button :class="{ on: tab === 'all' }" @click="switchTab('all')" :disabled="busy">所有人員</button>
+  </div>
+
+  <div class="card pick" v-if="boot && (boot.me || boot.viewer)">
+    <label>月份
+      <input type="month" v-model="ym" :max="thisMonth" @change="onMonthChange" :disabled="busy">
+    </label>
+    <span class="hint">每個時段 {{ boot.slotHours }} 小時；月合計未滿 1 小時不計。<span style="color:var(--c-warn)">●</span> 表示該上班日尚未勾選。</span>
+  </div>
+
+  <div v-if="busy && !month && !summary" class="loading">載入中…</div>
+
+  <!-- 人事主任：所有人員總表 -->
+  <div class="card" v-if="tab === 'all' && summary && !month">
+    <div class="hint" style="margin-bottom:8px">{{ summary.ym }} 各人員時數（唯讀）。點一列查看該人每日勾選。</div>
+    <table class="sum">
+      <thead><tr><th>處室</th><th>職稱</th><th>姓名</th><th class="n">計入</th><th class="n">原始</th><th class="n">已填／上班日</th><th>月表</th></tr></thead>
+      <tbody>
+        <tr v-for="p in summary.people" :key="p.dept + p.name" @click="openPerson(p)">
+          <td>{{ p.dept }}</td><td>{{ p.title }}</td>
+          <td>{{ p.name }} <span v-if="!p.hasAccount" class="warn">（未設定帳號）</span></td>
+          <td class="n"><b>{{ p.credited }}</b></td><td class="n">{{ p.raw }}</td>
+          <td class="n" :class="{ warn: p.filledDays < p.pastWorkingDays }">{{ p.filledDays }} / {{ p.pastWorkingDays }}</td>
+          <td>{{ p.reportAt || '—' }}</td>
+        </tr>
+      </tbody>
+      <tfoot><tr><td colspan="3">合計</td><td class="n"><b>{{ summaryTotal }}</b></td><td colspan="3"></td></tr></tfoot>
+    </table>
+  </div>
 
   <template v-if="month">
     <div class="card summary">
+      <div style="width:100%">
+        <b>{{ month.person.dept }} {{ month.person.title }} {{ month.person.name }}</b>
+        <span v-if="!month.editable" class="ro">唯讀</span>
+        <button v-if="tab === 'all'" style="float:right" @click="backToSummary" :disabled="busy">← 回總表</button>
+      </div>
       <div class="stat"><small>計入時數</small><br><b>{{ totals.credited }}</b> 小時</div>
       <div class="stat"><small>原始時數</small><br>{{ totals.raw }} 小時</div>
       <div class="stat"><small>已填上班日</small><br>{{ totals.filledDays }} / {{ pastWorkingDays }}</div>
-      <div class="actions">
+      <div class="actions" v-if="month.editable">
         <button @click="markRestNone" :disabled="busy || missing.length === 0">其餘未填日標為未延長</button>
         <button @click="save" :disabled="busy || !dirty">{{ dirty ? '儲存' : '已儲存' }}</button>
         <button class="primary" @click="generate" :disabled="busy">產生本月登記表</button>
@@ -90,11 +121,11 @@
         <span class="date">{{ d.day }} 日（{{ d.weekday }}）</span>
         <template v-if="d.working">
           <label v-for="(s, k) in boot.slots" :key="k"
-                 :class="['chip', { on: d.slots[k], disabled: isFuture(d) }]">
-            <input type="checkbox" :checked="d.slots[k]" :disabled="isFuture(d) || busy" @change="toggleSlot(d, k)">{{ s }}
+                 :class="['chip', { on: d.slots[k], disabled: locked(d) }]">
+            <input type="checkbox" :checked="d.slots[k]" :disabled="locked(d) || busy" @change="toggleSlot(d, k)">{{ s }}
           </label>
-          <label :class="['chip', 'none', { on: d.none, disabled: isFuture(d) }]">
-            <input type="checkbox" :checked="d.none" :disabled="isFuture(d) || busy" @change="toggleNone(d)">本日未延長服務
+          <label :class="['chip', 'none', { on: d.none, disabled: locked(d) }]">
+            <input type="checkbox" :checked="d.none" :disabled="locked(d) || busy" @change="toggleNone(d)">本日未延長服務
           </label>
           <span class="hrs">{{ hours(d) ? hours(d) + ' 小時' : '' }}</span>
         </template>
@@ -108,18 +139,12 @@
 const call = (fn, ...args) => new Promise((resolve, reject) => {
   google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
 });
-const store = {
-  get(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 無痕模式 */ } },
-};
 
 Vue.createApp({
   data() {
-    return { boot: null, dept: '', name: '', ym: '', thisMonth: '', month: null, days: [], dirty: false, busy: false, msg: null };
+    return { boot: null, tab: 'mine', ym: '', thisMonth: '', month: null, days: [], summary: null, dirty: false, busy: false, msg: null };
   },
   computed: {
-    deptNames() { return this.boot ? Object.keys(this.boot.departments) : []; },
-    people() { return this.boot && this.dept ? this.boot.departments[this.dept] || [] : []; },
     totals() {
       let raw = 0; let filled = 0;
       this.days.forEach((d) => {
@@ -132,43 +157,50 @@ Vue.createApp({
     },
     pastWorkingDays() { return this.days.filter((d) => d.working && !this.isFuture(d)).length; },
     missing() { return this.days.filter((d) => this.isMissing(d)); },
+    summaryTotal() { return this.summary ? this.summary.people.reduce((s, p) => s + p.credited, 0) : 0; },
   },
   methods: {
     hours(d) { return d.slots.filter(Boolean).length * this.boot.slotHours; },
     isFuture(d) { return d.date > this.boot.today; },
+    locked(d) { return !this.month.editable || this.isFuture(d); },
     isMissing(d) { return d.working && !this.isFuture(d) && !d.none && !d.slots.some(Boolean); },
     toggleSlot(d, k) { d.slots[k] = !d.slots[k]; if (d.slots[k]) d.none = false; this.dirty = true; },
     toggleNone(d) { d.none = !d.none; if (d.none) d.slots = [false, false, false]; this.dirty = true; },
     markRestNone() { this.missing.forEach((d) => { d.none = true; }); this.dirty = true; },
     confirmDiscard() { return !this.dirty || confirm('有尚未儲存的勾選，確定要放棄嗎？'); },
-    onDeptChange() {
-      if (this.month && !this.confirmDiscard()) { this.dept = this.month.person.dept; return; }
-      this.name = ''; this.month = null; this.days = []; this.dirty = false;
-    },
     applyMonth(m) {
       this.month = m;
       this.days = m.days.map((d) => ({ ...d, slots: d.slots.slice() }));
       this.dirty = false;
     },
     fail(e) { this.msg = { type: 'err', text: (e && e.message) || String(e) }; },
-    async load() {
-      if (!this.dept || !this.name || !this.ym) return;
-      if (this.month && !this.confirmDiscard()) {
-        // 取消：選單回到目前顯示的人與月份
-        this.dept = this.month.person.dept; this.name = this.month.person.name; this.ym = this.month.ym;
-        return;
-      }
-      store.set('ot.dept', this.dept); store.set('ot.name', this.name);
-      this.busy = true; this.msg = null; this.month = null;
-      try { this.applyMonth(await call('apiGetMonth', this.dept, this.name, this.ym)); }
-      catch (e) { this.fail(e); }
-      finally { this.busy = false; }
+    async run(fn) {
+      this.busy = true; this.msg = null;
+      try { await fn(); } catch (e) { this.fail(e); } finally { this.busy = false; }
+    },
+    async loadMine() {
+      this.month = null; this.summary = null;
+      await this.run(async () => { this.applyMonth(await call('apiGetMonth', '', '', this.ym)); });
+    },
+    async loadSummary() {
+      this.month = null; this.days = []; this.summary = null;
+      await this.run(async () => { this.summary = await call('apiSummary', this.ym); });
+    },
+    async openPerson(p) {
+      await this.run(async () => { this.applyMonth(await call('apiGetMonth', p.dept, p.name, this.ym)); });
+    },
+    backToSummary() { this.month = null; this.days = []; },
+    reload() { return this.tab === 'all' ? this.loadSummary() : this.loadMine(); },
+    switchTab(t) {
+      if (t === this.tab || !this.confirmDiscard()) return;
+      this.tab = t; this.reload();
+    },
+    onMonthChange() {
+      if (!this.confirmDiscard()) { this.ym = this.month ? this.month.ym : this.ym; return; }
+      this.reload();
     },
     payload() {
-      return {
-        dept: this.dept, name: this.name, ym: this.ym,
-        days: this.days.filter((d) => d.working).map((d) => ({ date: d.date, slots: d.slots, none: d.none })),
-      };
+      return { ym: this.ym, days: this.days.filter((d) => d.working).map((d) => ({ date: d.date, slots: d.slots, none: d.none })) };
     },
     async save(quiet) {
       this.busy = true;
@@ -187,7 +219,7 @@ Vue.createApp({
       if (!confirm(text)) return;
       this.busy = true; this.msg = { type: 'info', text: '產生中，約需 10～20 秒…' };
       try {
-        const r = await call('apiGenerateReport', this.dept, this.name, this.ym);
+        const r = await call('apiGenerateReport', '', '', this.ym);
         const bytes = Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0));
         const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
         const a = document.createElement('a');
@@ -196,7 +228,7 @@ Vue.createApp({
         this.msg = { type: 'ok', text: '已下載「' + r.fileName + '」。' +
           (r.emailedTo ? '已寄送給人事主任。' : '（尚未設定人事主任 Email，這次沒有寄信。）') +
           '請列印、簽名，經單位主管核章後送人事室。' };
-        this.applyMonth(await call('apiGetMonth', this.dept, this.name, this.ym));
+        this.applyMonth(await call('apiGetMonth', '', '', this.ym));
       } catch (e) { this.fail(e); }
       finally { this.busy = false; }
     },
@@ -208,14 +240,10 @@ Vue.createApp({
       this.boot = await call('apiBootstrap');
       this.thisMonth = this.boot.today.slice(0, 7);
       this.ym = this.thisMonth;
-      const d = store.get('ot.dept'); const n = store.get('ot.name');
-      if (d && this.boot.departments[d]) {
-        this.dept = d;
-        if (this.boot.departments[d].some((p) => p.name === n)) this.name = n;
-      }
+      this.tab = this.boot.me ? 'mine' : 'all';
     } catch (e) { this.fail(e); }
     finally { this.busy = false; }
-    if (this.name) this.load();
+    if (this.boot && (this.boot.me || this.boot.viewer)) this.reload();
   },
 }).mount('#app');
 </script>

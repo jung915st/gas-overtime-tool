@@ -2,14 +2,14 @@
  * 行政人員延長服務時數登記（Google Apps Script 網頁應用程式，綁定在登記試算表上）
  *
  * 分頁：
- *   人員名單      處室、職稱、姓名、啟用（V 或空白=啟用；填「停用」則不出現在下拉選單）
+ *   人員名單      處室、職稱、姓名、啟用（V 或空白=啟用；填「停用」則不能登入登記）、帳號（學校 Email）
  *   行事曆        日期、類型（放假／補班）、名稱、備註
  *   延長服務紀錄  每人每日一列
  *   月表紀錄      每次產生月表的紀錄
  *   列印暫存      產生 PDF 用，每次覆寫，請勿手動編輯
  */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 // ---------- 設定 ----------
 const SCHOOL_TITLE = '臺中市北區立人國小';
@@ -31,7 +31,7 @@ const SHEET = {
   PRINT: '列印暫存',
 };
 const HEADERS = {
-  ROSTER: ['處室', '職稱', '姓名', '啟用'],
+  ROSTER: ['處室', '職稱', '姓名', '啟用', '帳號'],
   CALENDAR: ['日期', '類型', '名稱', '備註'],
   RECORDS: ['日期', '處室', '職稱', '姓名'].concat(SLOTS, ['本日未延長服務', '時數', '更新時間']),
   REPORTS: ['產生時間', '月份', '處室', '職稱', '姓名', '原始時數', '計入時數', 'PDF', '寄送對象'],
@@ -275,12 +275,58 @@ function dataRows_(sh, width) {
   return n > 0 ? sh.getRange(2, 1, n, width).getValues() : [];
 }
 
+function normEmail_(v) { return String(v || '').trim().toLowerCase(); }
+
 function readRoster_() {
-  return dataRows_(sheet_(SHEET.ROSTER, HEADERS.ROSTER), 4)
+  return dataRows_(sheet_(SHEET.ROSTER, HEADERS.ROSTER), 5)
     .map(function (r) {
-      return { dept: String(r[0]).trim(), title: String(r[1]).trim(), name: String(r[2]).trim(), active: String(r[3]).trim() !== '停用' };
+      return { dept: String(r[0]).trim(), title: String(r[1]).trim(), name: String(r[2]).trim(),
+        active: String(r[3]).trim() !== '停用', email: normEmail_(r[4]) };
     })
     .filter(function (p) { return p.dept && p.name && p.active; });
+}
+
+/** 對外只回傳處室、職稱、姓名（不帶 Email）。 */
+function publicPerson_(p) { return { dept: p.dept, title: p.title, name: p.name }; }
+
+// ---------- 登入身分 ----------
+/** 網頁以部署者身分執行、限學校網域存取，同網域可取得登入者 Email。 */
+function currentEmail_() { return normEmail_(Session.getActiveUser().getEmail()); }
+
+/** 可檢視全部人員的帳號：人事主任 Email、指令碼屬性 VIEWER_EMAILS（逗號分隔）、部署者本人。 */
+function viewerEmails_() {
+  const extra = String(PropertiesService.getScriptProperties().getProperty('VIEWER_EMAILS') || '').split(/[,;\s]+/);
+  return [personnelEmail_(), normEmail_(Session.getEffectiveUser().getEmail())].concat(extra)
+    .map(normEmail_).filter(Boolean);
+}
+
+/** 目前登入者：{ email, me: 名單中對應的人或 null, viewer: 是否可檢視全部 } */
+function whoami_() {
+  const email = currentEmail_();
+  if (!email) throw new Error('讀不到登入帳號。請用學校 Google 帳號登入後重新整理。');
+  const mine = readRoster_().filter(function (p) { return p.email === email; });
+  if (mine.length > 1) throw new Error('帳號 ' + email + ' 在人員名單中對應到多人，請洽人事室修正。');
+  return { email: email, me: mine[0] || null, viewer: viewerEmails_().indexOf(email) >= 0 };
+}
+
+/** 本人才能登記／產生月表。dept、name 有帶時必須就是本人。 */
+function requireSelf_(dept, name) {
+  const w = whoami_();
+  if (!w.me) throw new Error('帳號 ' + w.email + ' 不在人員名單中，無法登記。請洽人事室在「人員名單」填入帳號。');
+  if ((dept && dept !== w.me.dept) || (name && name !== w.me.name)) throw new Error('只能登記自己的時數。');
+  return w.me;
+}
+
+/** 讀取某人的月資料：本人或檢視者。 */
+function requireReadable_(dept, name) {
+  const w = whoami_();
+  if (!dept && !name) {
+    if (!w.me) throw new Error('帳號 ' + w.email + ' 不在人員名單中。');
+    return w.me;
+  }
+  if (w.me && w.me.dept === dept && w.me.name === name) return w.me;
+  if (!w.viewer) throw new Error('只能查看自己的時數。');
+  return findPerson_(dept, name);
 }
 
 function findPerson_(dept, name) {
@@ -316,23 +362,25 @@ function todayStr_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd')
 
 // ---------- 網頁呼叫的 API ----------
 function apiBootstrap() {
-  const roster = readRoster_();
-  const depts = {};
-  DEPARTMENTS.forEach(function (d) { depts[d] = []; });
-  roster.forEach(function (p) {
-    if (!depts[p.dept]) depts[p.dept] = [];
-    depts[p.dept].push({ title: p.title, name: p.name });
-  });
-  return { version: APP_VERSION, departments: depts, today: todayStr_(), slots: SLOTS, slotHours: SLOT_HOURS };
+  const w = whoami_();
+  const out = { version: APP_VERSION, today: todayStr_(), slots: SLOTS, slotHours: SLOT_HOURS,
+    email: w.email, me: w.me ? publicPerson_(w.me) : null, viewer: w.viewer };
+  return out;
 }
 
 function apiGetMonth(dept, name, ym) {
-  const person = findPerson_(dept, name);
+  const person = requireReadable_(dept, name);
+  return monthView_(person, ym);
+}
+
+function monthView_(person, ym) {
   parseYm_(ym);
   const days = monthDays_(ym, readCalendar_());
-  const entries = readEntries_(dept, name, ym);
+  const entries = readEntries_(person.dept, person.name, ym);
+  const w = whoami_();
   return {
-    person: person,
+    person: publicPerson_(person),
+    editable: !!(w.me && w.me.dept === person.dept && w.me.name === person.name),
     ym: ym,
     today: todayStr_(),
     days: days.map(function (d) {
@@ -340,8 +388,34 @@ function apiGetMonth(dept, name, ym) {
       return Object.assign({}, d, { slots: e ? e.slots : [false, false, false], none: e ? e.none : false });
     }),
     totals: monthTotals_(days, entries),
-    lastReport: lastReport_(dept, name, ym),
+    lastReport: lastReport_(person.dept, person.name, ym),
   };
+}
+
+/** 人事主任檢視：某月所有人員的時數（唯讀）。 */
+function apiSummary(ym) {
+  const w = whoami_();
+  if (!w.viewer) throw new Error('只有人事主任可以查看所有人員的時數。');
+  parseYm_(ym);
+  const days = monthDays_(ym, readCalendar_());
+  const today = todayStr_();
+  const pastWorking = days.filter(function (d) { return d.working && d.date <= today; }).length;
+  const all = {};
+  dataRows_(sheet_(SHEET.RECORDS, HEADERS.RECORDS), HEADERS.RECORDS.length).forEach(function (r) {
+    const d = normDate_(r[0]);
+    if (!d || d.slice(0, 7) !== ym) return;
+    const k = String(r[1]).trim() + '|' + String(r[3]).trim();
+    (all[k] = all[k] || {})[d] = { slots: [isMark_(r[4]), isMark_(r[5]), isMark_(r[6])], none: isMark_(r[7]) };
+  });
+  const people = readRoster_().map(function (p) {
+    const t = monthTotals_(days, all[p.dept + '|' + p.name] || {});
+    const rep = lastReport_(p.dept, p.name, ym);
+    return Object.assign(publicPerson_(p), {
+      raw: t.raw, credited: t.credited, filledDays: t.filledDays, pastWorkingDays: pastWorking,
+      hasAccount: !!p.email, reportAt: rep ? rep.at : '',
+    });
+  });
+  return { ym: ym, people: people };
 }
 
 /**
@@ -349,7 +423,7 @@ function apiGetMonth(dept, name, ym) {
  * 只接受該月、上班日、今天以前的日期；全空白的日子會刪除舊紀錄。
  */
 function apiSaveMonth(payload) {
-  const person = findPerson_(payload.dept, payload.name);
+  const person = requireSelf_(payload.dept, payload.name);
   const ym = payload.ym;
   const days = monthDays_(ym, readCalendar_());
   const byDate = {};
@@ -394,14 +468,14 @@ function apiSaveMonth(payload) {
   } finally {
     lock.releaseLock();
   }
-  return apiGetMonth(person.dept, person.name, ym);
+  return monthView_(person, ym);
 }
 
 /** 產生月表 PDF、存到雲端資料夾、寄給人事主任。回傳 PDF（base64）供網頁下載。 */
 function apiGenerateReport(dept, name, ym) {
-  const person = findPerson_(dept, name);
+  const person = requireSelf_(dept, name);
   const days = monthDays_(ym, readCalendar_());
-  const entries = readEntries_(dept, name, ym);
+  const entries = readEntries_(person.dept, person.name, ym);
   const layout = buildReportLayout_(person, ym, days, entries);
   const p = parseYm_(ym);
   const fileName = (p.y - 1911) + '年' + p.m + '月 延長服務時數登記表 ' + person.dept + ' ' + person.title + ' ' + person.name + '.pdf';
@@ -528,9 +602,10 @@ function personnelEmail_() {
 /** 建立缺少的分頁；名單與行事曆只在空白時填入預設值，不覆蓋已編輯的內容。 */
 function setupSheets_() {
   const roster = sheet_(SHEET.ROSTER, HEADERS.ROSTER);
+  if (String(roster.getRange(1, 5).getValue()).trim() === '') roster.getRange(1, 5).setValue(HEADERS.ROSTER[4]); // v1.2 新增「帳號」欄
   if (roster.getLastRow() <= 1) {
-    roster.getRange(2, 1, DEFAULT_ROSTER.length, 4)
-      .setValues(DEFAULT_ROSTER.map(function (r) { return r.concat(['V']); }));
+    roster.getRange(2, 1, DEFAULT_ROSTER.length, 5)
+      .setValues(DEFAULT_ROSTER.map(function (r) { return r.concat(['V', '']); }));
   }
   const cal = sheet_(SHEET.CALENDAR, HEADERS.CALENDAR);
   if (cal.getLastRow() <= 1) {
@@ -589,9 +664,15 @@ function menuSetPersonnelEmail() {
 function menuCheck() {
   const roster = readRoster_();
   const unknown = roster.filter(function (p) { return DEPARTMENTS.indexOf(p.dept) < 0; });
+  const noAccount = roster.filter(function (p) { return !p.email; });
+  const seen = {}; const dup = [];
+  roster.forEach(function (p) { if (p.email) { if (seen[p.email]) dup.push(p.email); seen[p.email] = 1; } });
   SpreadsheetApp.getUi().alert(
     '版本 ' + APP_VERSION + '\n' +
     '名單 ' + roster.length + ' 人' + (unknown.length ? '（處室不在清單中：' + unknown.map(function (p) { return p.name; }).join('、') + '）' : '') + '\n' +
+    '未填帳號：' + (noAccount.length ? noAccount.map(function (p) { return p.name; }).join('、') : '無') + '\n' +
+    (dup.length ? '帳號重複：' + dup.join('、') + '\n' : '') +
+    '可檢視全部：' + viewerEmails_().join('、') + '\n' +
     '行事曆 ' + Object.keys(readCalendar_()).length + ' 天\n' +
     '人事主任 Email：' + (personnelEmail_() || '（未設定，不寄信）') + '\n' +
     '月表資料夾：' + reportFolder_().getUrl());
