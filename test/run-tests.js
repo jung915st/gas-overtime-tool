@@ -268,6 +268,47 @@ test('登入身分：帳號對應本人、人事主任可檢視、其他人被�
   assert.throws(() => ctx.apiSaveMonth({ ym: '2027-03', days: [] }), /不在人員名單/);
 });
 
+test('管理者代理：替任何人儲存、產生月表，紀錄操作者；人事主任仍唯讀', () => {
+  const { ctx, sheets, props, as } = makeEnv('2027-03-10');
+  props.PERSONNEL_EMAIL = 'hr@school.tw';
+  as('admin@school.tw'); // 部署者
+  let boot = plain(ctx.apiBootstrap());
+  assert.deepStrictEqual([boot.admin, boot.viewer, boot.me], [true, true, null]);
+  const m = plain(ctx.apiGetMonth('總務處', '幹事（待填）', '2027-03'));
+  assert.deepStrictEqual([m.editable, m.proxy], [true, true]);
+  ctx.apiSaveMonth({ dept: '總務處', name: '幹事（待填）', ym: '2027-03', days: [{ date: '2027-03-02', slots: [true, true, false] }] });
+  const rec = sheets['延長服務紀錄'];
+  assert.deepStrictEqual(rec.cells[1].slice(1, 4), ['總務處', '幹事', '幹事（待填）']);
+  assert.strictEqual(rec.cells[1][10], 'admin@school.tw');
+  assert.strictEqual(rec.get(1, 11), '操作者');
+  const r = plain(ctx.apiGenerateReport('總務處', '幹事（待填）', '2027-03'));
+  assert.ok(r.fileName.includes('幹事（待填）'));
+  assert.ok(calls.mails[0].htmlBody.includes('管理者 admin@school.tw 代為產生'));
+  assert.strictEqual(sheets['月表紀錄'].get(2, 10), 'admin@school.tw');
+  // 管理者仍不能替名單外的人登記
+  assert.throws(() => ctx.apiSaveMonth({ dept: '總務處', name: '不存在', ym: '2027-03', days: [] }), /找不到/);
+  // 驗證規則照常（假日、未來日期）
+  assert.throws(() => ctx.apiSaveMonth({ dept: '總務處', name: '幹事（待填）', ym: '2027-03', days: [{ date: '2027-03-01', slots: [true, false, false] }] }), /和平紀念日補假/);
+
+  // ADMIN_EMAILS 也是管理者
+  props.ADMIN_EMAILS = 'dev@school.tw';
+  as('dev@school.tw');
+  assert.strictEqual(plain(ctx.apiBootstrap()).admin, true);
+
+  // 人事主任：可看不可改
+  as('hr@school.tw');
+  boot = plain(ctx.apiBootstrap());
+  assert.deepStrictEqual([boot.admin, boot.viewer], [false, true]);
+  assert.strictEqual(plain(ctx.apiGetMonth('總務處', '幹事（待填）', '2027-03')).editable, false);
+  assert.throws(() => ctx.apiSaveMonth({ dept: '總務處', name: '幹事（待填）', ym: '2027-03', days: [] }), /不在人員名單/);
+
+  // 本人登記：操作者「本人」
+  as('幹事（待填）');
+  ctx.apiSaveMonth({ ym: '2027-03', days: [{ date: '2027-03-03', none: true }] });
+  assert.strictEqual(rec.cells[2][10], '本人');
+  assert.strictEqual(plain(ctx.apiGetMonth('', '', '2027-03')).proxy, false);
+});
+
 test('人事主任總表：每人月合計、未填帳號、已產生月表', () => {
   const { ctx, props, as } = makeEnv('2027-03-10');
   as('資訊組長（待填）');

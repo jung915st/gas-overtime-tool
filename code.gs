@@ -9,7 +9,7 @@
  *   列印暫存      產生 PDF 用，每次覆寫，請勿手動編輯
  */
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 
 // ---------- 設定 ----------
 const SCHOOL_TITLE = '臺中市北區立人國小';
@@ -35,8 +35,8 @@ const SHEET = {
 const HEADERS = {
   ROSTER: ['處室', '職稱', '姓名', '啟用', '帳號'],
   CALENDAR: ['日期', '類型', '名稱', '備註'],
-  RECORDS: ['日期', '處室', '職稱', '姓名'].concat(SLOTS, ['本日未延長服務', '時數', '更新時間']),
-  REPORTS: ['產生時間', '月份', '處室', '職稱', '姓名', '原始時數', '計入時數', 'PDF', '寄送對象'],
+  RECORDS: ['日期', '處室', '職稱', '姓名'].concat(SLOTS, ['本日未延長服務', '時數', '更新時間', '操作者']),
+  REPORTS: ['產生時間', '月份', '處室', '職稱', '姓名', '原始時數', '計入時數', 'PDF', '寄送對象', '操作者'],
 };
 
 /** 預設職缺：五處室的主任與組長，另含學務處護理師、總務處幹事。
@@ -308,21 +308,35 @@ function viewerEmails_() {
     .map(normEmail_).filter(Boolean);
 }
 
-/** 目前登入者：{ email, me: 名單中對應的人或 null, viewer: 是否可檢視全部 } */
+/** 管理者（除錯用，可代替任何人登記、產生月表）：部署者本人與指令碼屬性 ADMIN_EMAILS（逗號分隔）。 */
+function adminEmails_() {
+  const extra = String(PropertiesService.getScriptProperties().getProperty('ADMIN_EMAILS') || '').split(/[,;\s]+/);
+  return [normEmail_(Session.getEffectiveUser().getEmail())].concat(extra).map(normEmail_).filter(Boolean);
+}
+
+/** 目前登入者：{ email, me: 名單中對應的人或 null, viewer: 是否可檢視全部, admin: 是否可代理 } */
 function whoami_() {
   const email = currentEmail_();
   if (!email) throw new Error('讀不到登入帳號。請用學校 Google 帳號登入後重新整理。');
   const mine = readRoster_().filter(function (p) { return p.email === email; });
   if (mine.length > 1) throw new Error('帳號 ' + email + ' 在人員名單中對應到多人，請洽人事室修正。');
-  return { email: email, me: mine[0] || null, viewer: viewerEmails_().indexOf(email) >= 0 };
+  const admin = adminEmails_().indexOf(email) >= 0;
+  return { email: email, me: mine[0] || null, viewer: admin || viewerEmails_().indexOf(email) >= 0, admin: admin };
 }
 
-/** 本人才能登記／產生月表。dept、name 有帶時必須就是本人。 */
+/** 本人才能登記／產生月表（管理者可代理任何人）。dept、name 有帶時必須就是本人。 */
 function requireSelf_(dept, name) {
   const w = whoami_();
+  if (w.admin && dept && name && !(w.me && w.me.dept === dept && w.me.name === name)) return findPerson_(dept, name);
   if (!w.me) throw new Error('帳號 ' + w.email + ' 不在人員名單中，無法登記。請洽人事室在「人員名單」填入帳號。');
   if ((dept && dept !== w.me.dept) || (name && name !== w.me.name)) throw new Error('只能登記自己的時數。');
   return w.me;
+}
+
+/** 寫入紀錄的「操作者」：本人填「本人」，管理者代理填管理者帳號。 */
+function operatorLabel_(person) {
+  const w = whoami_();
+  return w.me && w.me.dept === person.dept && w.me.name === person.name ? '本人' : w.email;
 }
 
 /** 讀取某人的月資料：本人或檢視者。 */
@@ -372,7 +386,7 @@ function todayStr_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd')
 function apiBootstrap() {
   const w = whoami_();
   const out = { version: APP_VERSION, today: todayStr_(), slots: SLOTS, slotHours: SLOT_HOURS,
-    email: w.email, me: w.me ? publicPerson_(w.me) : null, viewer: w.viewer };
+    email: w.email, me: w.me ? publicPerson_(w.me) : null, viewer: w.viewer, admin: w.admin };
   return out;
 }
 
@@ -388,7 +402,8 @@ function monthView_(person, ym) {
   const w = whoami_();
   return {
     person: publicPerson_(person),
-    editable: !!(w.me && w.me.dept === person.dept && w.me.name === person.name),
+    editable: w.admin || !!(w.me && w.me.dept === person.dept && w.me.name === person.name),
+    proxy: !(w.me && w.me.dept === person.dept && w.me.name === person.name),
     ym: ym,
     today: todayStr_(),
     days: days.map(function (d) {
@@ -456,6 +471,7 @@ function apiSaveMonth(payload) {
   try {
     const sh = sheet_(SHEET.RECORDS, HEADERS.RECORDS);
     const existing = readEntries_(person.dept, person.name, ym);
+    const operator = operatorLabel_(person);
     const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
     const toDelete = []; const toAppend = [];
     Object.keys(incoming).sort().forEach(function (date) {
@@ -463,7 +479,7 @@ function apiSaveMonth(payload) {
       if (!x.any) { if (old) toDelete.push(old.row); return; }
       if (old && old.none === x.none && old.slots.every(function (v, k) { return v === x.slots[k]; })) return;
       const rowVals = [date, person.dept, person.title, person.name]
-        .concat(x.slots.map(function (v) { return v ? 'V' : ''; }), [x.none ? 'V' : '', dayHours_(x.slots), now]);
+        .concat(x.slots.map(function (v) { return v ? 'V' : ''; }), [x.none ? 'V' : '', dayHours_(x.slots), now, operator]);
       if (old) sh.getRange(old.row, 1, 1, rowVals.length).setValues([rowVals]);
       else toAppend.push(rowVals);
     });
@@ -499,6 +515,7 @@ function apiGenerateReport(dept, name, ym) {
   }
 
   const file = reportFolder_().createFile(blob);
+  const operator = operatorLabel_(person);
   const to = personnelEmail_();
   if (to) {
     MailApp.sendEmail({
@@ -509,14 +526,16 @@ function apiGenerateReport(dept, name, ym) {
         person.dept + ' ' + person.title + ' ' + person.name + ' 已產生 ' + (p.y - 1911) + ' 年 ' + p.m + ' 月延長服務時數登記表。<br>' +
         '原始時數 ' + layout.totals.raw + ' 小時，計入 <b>' + layout.totals.credited + '</b> 小時' +
         '（已填 ' + layout.totals.filledDays + '／' + layout.totals.workingDays + ' 個上班日）。<br>' +
-        '紙本將由當事人列印、簽名並經單位主管核章後送人事室。<br><br>（本信由延長服務時數登記系統自動寄出）',
+        '紙本將由當事人列印、簽名並經單位主管核章後送人事室。<br>' +
+        (operator === '本人' ? '' : '<b>此表由管理者 ' + operator + ' 代為產生。</b><br>') +
+        '<br>（本信由延長服務時數登記系統自動寄出）',
       attachments: [blob],
       name: '延長服務時數登記',
     });
   }
   sheet_(SHEET.REPORTS, HEADERS.REPORTS).appendRow([
     Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'), ym, person.dept, person.title, person.name,
-    layout.totals.raw, layout.totals.credited, file.getUrl(), to || '（未設定，未寄送）',
+    layout.totals.raw, layout.totals.credited, file.getUrl(), to || '（未設定，未寄送）', operator,
   ]);
   return {
     fileName: fileName,
@@ -606,6 +625,14 @@ function personnelEmail_() {
   return String(v || PERSONNEL_EMAIL_DEFAULT || '').trim();
 }
 
+/** 舊版分頁補上新增的標題欄（只補空白的標題格）。 */
+function ensureHeader_(sh, headers) {
+  headers.forEach(function (h, i) {
+    const c = sh.getRange(1, i + 1);
+    if (String(c.getValue()).trim() === '') c.setValue(h);
+  });
+}
+
 // ---------- 選單 ----------
 /** 建立缺少的分頁；名單與行事曆只在空白時填入預設值，不覆蓋已編輯的內容。 */
 function setupSheets_() {
@@ -621,6 +648,8 @@ function setupSheets_() {
     cal.getRange(2, 1, DEFAULT_CALENDAR.length, 4).setValues(DEFAULT_CALENDAR);
   }
   const rec = sheet_(SHEET.RECORDS, HEADERS.RECORDS);
+  ensureHeader_(rec, HEADERS.RECORDS);
+  ensureHeader_(sheet_(SHEET.REPORTS, HEADERS.REPORTS), HEADERS.REPORTS);
   rec.getRange('A:A').setNumberFormat('@');
   sheet_(SHEET.REPORTS, HEADERS.REPORTS);
   sheet_(SHEET.PRINT);
@@ -681,6 +710,7 @@ function menuCheck() {
     '未填帳號：' + (noAccount.length ? noAccount.map(function (p) { return p.name; }).join('、') : '無') + '\n' +
     (dup.length ? '帳號重複：' + dup.join('、') + '\n' : '') +
     '可檢視全部：' + viewerEmails_().join('、') + '\n' +
+    '管理者（可代理登記）：' + adminEmails_().join('、') + '\n' +
     '行事曆 ' + Object.keys(readCalendar_()).length + ' 天\n' +
     '人事主任 Email：' + (personnelEmail_() || '（未設定，不寄信）') + '\n' +
     '月表資料夾：' + reportFolder_().getUrl());

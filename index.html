@@ -79,7 +79,7 @@
 
   <!-- 人事主任：所有人員總表 -->
   <div class="card" v-if="tab === 'all' && summary && !month">
-    <div class="hint" style="margin-bottom:8px">{{ summary.ym }} 各人員時數（唯讀）。點一列查看該人每日勾選。</div>
+    <div class="hint" style="margin-bottom:8px">{{ summary.ym }} 各人員時數{{ boot.admin ? '。管理者點一列可代理登記或產生月表。' : '（唯讀）。點一列查看該人每日勾選。' }}</div>
     <table class="sum">
       <thead><tr><th>處室</th><th>職稱</th><th>姓名</th><th class="n">計入</th><th class="n">原始</th><th class="n">已填／上班日</th><th>月表</th></tr></thead>
       <tbody>
@@ -100,6 +100,7 @@
       <div style="width:100%">
         <b>{{ month.person.dept }} {{ month.person.title }} {{ month.person.name }}</b>
         <span v-if="!month.editable" class="ro">唯讀</span>
+        <span v-else-if="month.proxy" class="ro" style="background:var(--c-warn)">管理者代理</span>
         <button v-if="tab === 'all'" style="float:right" @click="backToSummary" :disabled="busy">← 回總表</button>
       </div>
       <div class="stat"><small>計入時數</small><br><b>{{ totals.credited }}</b> 小時</div>
@@ -109,6 +110,9 @@
         <button @click="markRestNone" :disabled="busy || missing.length === 0">其餘未填日標為未延長</button>
         <button @click="save" :disabled="busy || !dirty">{{ dirty ? '儲存' : '已儲存' }}</button>
         <button class="primary" @click="generate" :disabled="busy">產生本月登記表</button>
+      </div>
+      <div class="msg info" style="width:100%;margin:0" v-if="month.editable && month.proxy">
+        管理者代理模式：儲存與產生月表都會記錄你的帳號為操作者，月表寄給人事主任時會註明代為產生。
       </div>
       <div class="hint" style="width:100%" v-if="month.lastReport">
         上次產生：{{ month.lastReport.at }}，計入 {{ month.lastReport.credited }} 小時，寄送：{{ month.lastReport.emailedTo }}
@@ -189,7 +193,7 @@ Vue.createApp({
     async openPerson(p) {
       await this.run(async () => { this.applyMonth(await call('apiGetMonth', p.dept, p.name, this.ym)); });
     },
-    backToSummary() { this.month = null; this.days = []; },
+    backToSummary() { if (this.confirmDiscard()) this.loadSummary(); },
     reload() { return this.tab === 'all' ? this.loadSummary() : this.loadMine(); },
     switchTab(t) {
       if (t === this.tab || !this.confirmDiscard()) return;
@@ -200,7 +204,7 @@ Vue.createApp({
       this.reload();
     },
     payload() {
-      return { ym: this.ym, days: this.days.filter((d) => d.working).map((d) => ({ date: d.date, slots: d.slots, none: d.none })) };
+      return { dept: this.month.person.dept, name: this.month.person.name, ym: this.ym, days: this.days.filter((d) => d.working).map((d) => ({ date: d.date, slots: d.slots, none: d.none })) };
     },
     async save(quiet) {
       this.busy = true;
@@ -215,11 +219,12 @@ Vue.createApp({
       if (this.dirty && !(await this.save(true))) return;
       const miss = this.missing.length;
       const text = (miss ? '還有 ' + miss + ' 個上班日沒有勾選。\n' : '') +
-        '確定產生 ' + this.ym + ' 的登記表？\n（計入 ' + this.totals.credited + ' 小時，會同時寄一份給人事主任）';
+        (this.month.proxy ? '【管理者代理】' + this.month.person.name + '\n' : '') + '確定產生 ' + this.ym + ' 的登記表？\n（計入 ' + this.totals.credited + ' 小時，會同時寄一份給人事主任）';
       if (!confirm(text)) return;
       this.busy = true; this.msg = { type: 'info', text: '產生中，約需 10～20 秒…' };
       try {
-        const r = await call('apiGenerateReport', '', '', this.ym);
+        const who = this.month.person;
+        const r = await call('apiGenerateReport', who.dept, who.name, this.ym);
         const bytes = Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0));
         const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
         const a = document.createElement('a');
@@ -228,7 +233,7 @@ Vue.createApp({
         this.msg = { type: 'ok', text: '已下載「' + r.fileName + '」。' +
           (r.emailedTo ? '已寄送給人事主任。' : '（尚未設定人事主任 Email，這次沒有寄信。）') +
           '請列印、簽名，經單位主管核章後送人事室。' };
-        this.applyMonth(await call('apiGetMonth', '', '', this.ym));
+        this.applyMonth(await call('apiGetMonth', who.dept, who.name, this.ym));
       } catch (e) { this.fail(e); }
       finally { this.busy = false; }
     },
