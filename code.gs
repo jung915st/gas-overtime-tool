@@ -9,12 +9,14 @@
  *   列印暫存      產生 PDF 用，每次覆寫，請勿手動編輯
  */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 
 // ---------- 設定 ----------
 const SCHOOL_TITLE = '臺中市北區立人國小';
 const DEPARTMENTS = ['教務處', '學務處', '總務處', '輔導室', '幼兒園'];
 const TZ = 'Asia/Taipei';
+/** 人員名單只填帳號名稱（沒有 @）時自動補上的學校網域 */
+const SCHOOL_DOMAIN = 'mail.lres.tc.edu.tw';
 const SLOTS = ['07:31-08:00', '12:01-12:30', '16:31-17:00'];
 const SLOT_HOURS = 0.5;
 const PDF_FONT = 'Noto Serif TC'; // Google 試算表沒有標楷體，用最接近的明體
@@ -277,11 +279,17 @@ function dataRows_(sh, width) {
 
 function normEmail_(v) { return String(v || '').trim().toLowerCase(); }
 
+/** 名單的帳號欄：只填帳號名稱時補上學校網域。 */
+function rosterEmail_(v) {
+  const e = normEmail_(v);
+  return e && e.indexOf('@') < 0 ? e + '@' + SCHOOL_DOMAIN : e;
+}
+
 function readRoster_() {
   return dataRows_(sheet_(SHEET.ROSTER, HEADERS.ROSTER), 5)
     .map(function (r) {
       return { dept: String(r[0]).trim(), title: String(r[1]).trim(), name: String(r[2]).trim(),
-        active: String(r[3]).trim() !== '停用', email: normEmail_(r[4]) };
+        active: String(r[3]).trim() !== '停用', email: rosterEmail_(r[4]) };
     })
     .filter(function (p) { return p.dept && p.name && p.active; });
 }

@@ -251,6 +251,11 @@ test('登入身分：帳號對應本人、人事主任可檢視、其他人被�
   as('b@school.tw');
   assert.strictEqual(plain(ctx.apiBootstrap()).viewer, true);
 
+  // 名單只填帳號名稱 → 自動補學校網域
+  sheets['人員名單'].set(4, 5, 'Teacher4');
+  as('teacher4@mail.lres.tc.edu.tw');
+  assert.strictEqual(plain(ctx.apiBootstrap()).me.name, sheets['人員名單'].get(4, 3));
+
   // 同一帳號對應兩人 → 拒絕
   sheets['人員名單'].set(3, 5, 'p2@school.tw');
   as('p2@school.tw');
