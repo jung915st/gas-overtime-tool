@@ -38,6 +38,14 @@ class Range {
     });
     return rangeProxy(this);
   }
+  getValue() { return this.sheet.get(this.r, this.c); }
+  sort(col) {
+    const rows = this.getValues();
+    const k = col - this.c;
+    rows.sort((a, b) => String(a[k]).localeCompare(String(b[k])));
+    rows.forEach((row, i) => row.forEach((v, j) => this.sheet.set(this.r + i, this.c + j, v)));
+    return rangeProxy(this);
+  }
   merge() { calls.merges.push([this.sheet.name, this.r, this.c, this.nr, this.nc]); return rangeProxy(this); }
 }
 let nextGid = 100;
@@ -127,14 +135,16 @@ test('學年度：8 月換學年', () => {
   assert.strictEqual(ctx.academicYear_(2027, 8), 116);
 });
 
-test('月曆：週末、範本假日、補班', () => {
+test('月曆：週末、官方假日、補班', () => {
   const { ctx, sheets } = makeEnv('2027-04-30');
   const days = plain(ctx.monthDays_('2027-04', ctx.readCalendar_()));
   assert.strictEqual(days.length, 30);
   const d = (n) => days[n - 1];
   assert.deepStrictEqual([d(1).working, d(3).working, d(5).working, d(6).working, d(7).working], [true, false, false, false, true]);
-  assert.strictEqual(d(3).label, '例假日、兒童節、清明節連假');
-  assert.strictEqual(d(5).label, '兒童節、清明節連假');
+  assert.strictEqual(d(3).label, '例假日');
+  assert.strictEqual(d(4).label, '例假日、兒童節');
+  assert.strictEqual(d(5).label, '清明節');
+  assert.strictEqual(d(6).label, '兒童節補假');
   assert.strictEqual(d(1).weekday, '四');
   // 補班的星期六算上班日
   sheets['行事曆'].set(20, 1, '2027-04-10'); sheets['行事曆'].set(20, 2, '補班'); sheets['行事曆'].set(20, 3, '補班日');
@@ -145,6 +155,28 @@ test('月曆：週末、範本假日、補班', () => {
   sheets['行事曆'].set(21, 1, new Date(Date.UTC(2027, 3, 13, 16))); // 台北 4/14 00:00
   sheets['行事曆'].set(21, 2, '放假'); sheets['行事曆'].set(21, 3, '校慶補假');
   assert.strictEqual(ctx.readCalendar_()['2027-04-14'].name, '校慶補假');
+});
+
+test('更新行事曆：刪舊範本、補官方假日、保留自訂', () => {
+  const { ctx, sheets } = makeEnv('2027-03-31');
+  const cal = sheets['行事曆'];
+  cal.cells = [['日期', '類型', '名稱', '備註'],
+    ['2027-02-27', '放假', '和平紀念日', '範本'],
+    ['2027-03-01', '放假', '和平紀念日補假', '範本'],
+    ['2027-04-14', '放假', '校慶補假', ''],
+    ['2027-10-11', '補班', '自訂', '']];
+  const r = plain(ctx.syncCalendar_());
+  assert.strictEqual(r.removed, 2);
+  const c = ctx.readCalendar_();
+  assert.ok(!c['2027-02-27']);
+  assert.strictEqual(c['2027-03-01'].name, '和平紀念日補假');
+  assert.strictEqual(c['2027-04-14'].name, '校慶補假');
+  assert.strictEqual(c['2027-10-11'].name, '自訂'); // 已存在的日期不覆蓋
+  assert.strictEqual(r.added, 25 - 1); // DEFAULT_CALENDAR 25 天，10/11 已有自訂列
+  assert.strictEqual(r.total, 25 + 1); // 加上校慶補假
+  const dates = cal.cells.slice(1).map((row) => row[0]);
+  assert.deepStrictEqual(dates, dates.slice().sort());
+  assert.strictEqual(plain(ctx.syncCalendar_()).added, 0); // 重複執行不會重複新增
 });
 
 test('初始化：21 人、五處室，不重複填入', () => {
@@ -224,11 +256,11 @@ test('月表版面：連續假日合併、合計列、勾選符號', () => {
   assert.deepStrictEqual(L.values[3], ['4月1日(四)', '☑07:31-08:00', '☐12:01-12:30', '☑16:31-17:00', '☐本日未延長服務', 1]);
   assert.strictEqual(L.values[4][4], '☑本日未延長服務');
   assert.strictEqual(L.values[4][5], 0);
-  // 4/3～4/6 合併成一格
-  assert.strictEqual(L.values[5][1], '例假日、兒童節、清明節連假');
+  // 4/3～4/6 連續放假合併成一格，名稱依序串接
+  assert.strictEqual(L.values[5][1], '例假日、兒童節、清明節、兒童節補假');
   assert.ok(L.merges.some((m) => m[0] === 6 && m[1] === 2 && m[2] === 4 && m[3] === 5));
   // 4/30 單日假
-  assert.strictEqual(L.values[32][1], '勞動節連假');
+  assert.strictEqual(L.values[32][1], '勞動節補假');
   assert.deepStrictEqual(L.values[L.totalRow - 1].slice(1, 4), ['合計時數：', 1, '小時（原始 1 小時，未滿 1 小時不計）']);
   assert.strictEqual(L.values.length, L.notesFrom - 1 + 6);
   L.values.forEach((r) => assert.strictEqual(r.length, 6));

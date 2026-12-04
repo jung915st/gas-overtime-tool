@@ -9,7 +9,7 @@
  *   列印暫存      產生 PDF 用，每次覆寫，請勿手動編輯
  */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 
 // ---------- 設定 ----------
 const SCHOOL_TITLE = '臺中市北區立人國小';
@@ -63,19 +63,35 @@ const DEFAULT_ROSTER = [
   ['幼兒園', '教保組長', '教保組長（待填）'],
 ];
 
-/** 預設行事曆（週末自動算例假日，不必列）。2～6 月取自 115 學年度登記表範本。 */
+/** 預設行事曆，依行政院人事行政總處公告的辦公日曆表（116 年無補行上班日）。
+ *  週末本來就是例假日，列出來只是讓月表顯示節日名稱。學校另有調整（校慶補假等）請直接加在「行事曆」分頁。 */
+const CALENDAR_SOURCE = '人事總處116年辦公日曆表';
 const DEFAULT_CALENDAR = [
-  ['2026-12-25', '放假', '行憲紀念日', '依紀念日及節日實施條例，請人事確認'],
-  ['2027-01-01', '放假', '開國紀念日', ''],
-  ['2027-02-27', '放假', '和平紀念日', '範本'],
-  ['2027-02-28', '放假', '和平紀念日', '範本'],
-  ['2027-03-01', '放假', '和平紀念日補假', '範本'],
-  ['2027-04-03', '放假', '兒童節、清明節連假', '範本'],
-  ['2027-04-04', '放假', '兒童節、清明節連假', '範本'],
-  ['2027-04-05', '放假', '兒童節、清明節連假', '範本'],
-  ['2027-04-06', '放假', '兒童節、清明節連假', '範本'],
-  ['2027-04-30', '放假', '勞動節連假', '範本'],
-  ['2027-06-09', '放假', '端午節', '範本'],
+  ['2026-12-25', '放假', '行憲紀念日', '人事總處115年辦公日曆表'],
+  ['2027-01-01', '放假', '開國紀念日', CALENDAR_SOURCE],
+  ['2027-02-04', '放假', '除夕前一日', CALENDAR_SOURCE],
+  ['2027-02-05', '放假', '除夕', CALENDAR_SOURCE],
+  ['2027-02-06', '放假', '春節', CALENDAR_SOURCE],
+  ['2027-02-07', '放假', '春節', CALENDAR_SOURCE],
+  ['2027-02-08', '放假', '春節', CALENDAR_SOURCE],
+  ['2027-02-09', '放假', '春節補假', CALENDAR_SOURCE],
+  ['2027-02-10', '放假', '春節補假', CALENDAR_SOURCE],
+  ['2027-02-28', '放假', '和平紀念日', CALENDAR_SOURCE],
+  ['2027-03-01', '放假', '和平紀念日補假', CALENDAR_SOURCE],
+  ['2027-04-04', '放假', '兒童節', CALENDAR_SOURCE],
+  ['2027-04-05', '放假', '清明節', CALENDAR_SOURCE],
+  ['2027-04-06', '放假', '兒童節補假', CALENDAR_SOURCE],
+  ['2027-04-30', '放假', '勞動節補假', CALENDAR_SOURCE],
+  ['2027-05-01', '放假', '勞動節', CALENDAR_SOURCE],
+  ['2027-06-09', '放假', '端午節', CALENDAR_SOURCE],
+  ['2027-09-15', '放假', '中秋節', CALENDAR_SOURCE],
+  ['2027-09-28', '放假', '教師節', CALENDAR_SOURCE],
+  ['2027-10-10', '放假', '國慶日', CALENDAR_SOURCE],
+  ['2027-10-11', '放假', '國慶日補假', CALENDAR_SOURCE],
+  ['2027-10-25', '放假', '臺灣光復暨金門古寧頭大捷紀念日', CALENDAR_SOURCE],
+  ['2027-12-24', '放假', '行憲紀念日補假', CALENDAR_SOURCE],
+  ['2027-12-25', '放假', '行憲紀念日', CALENDAR_SOURCE],
+  ['2027-12-31', '放假', '開國紀念日補假', CALENDAR_SOURCE],
 ];
 
 const REPORT_NOTES = [
@@ -101,6 +117,7 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('延長服務登記')
     .addItem('初始化分頁（名單、行事曆）', 'menuSetup')
+    .addItem('更新行事曆（官方辦公日曆）', 'menuSyncCalendar')
     .addItem('設定人事主任 Email', 'menuSetPersonnelEmail')
     .addItem('檢查設定', 'menuCheck')
     .addToUi();
@@ -530,6 +547,33 @@ function setupSheets_() {
 function menuSetup() {
   const r = setupSheets_();
   SpreadsheetApp.getUi().alert('已建立分頁。\n人員名單 ' + r.roster + ' 人、行事曆 ' + r.calendar + ' 天。\n請到「行事曆」補上春節等其他假日與補班日。');
+}
+
+/**
+ * 把 DEFAULT_CALENDAR 合併進「行事曆」分頁：刪除舊版範本列（備註為「範本」），
+ * 補上缺少的日期；已存在的日期（含自己加的校內假日、補班）不動。
+ */
+function syncCalendar_() {
+  const cal = sheet_(SHEET.CALENDAR, HEADERS.CALENDAR);
+  let removed = 0;
+  for (let r = cal.getLastRow(); r >= 2; r--) {
+    if (String(cal.getRange(r, 4).getValue()).trim() === '範本') { cal.deleteRow(r); removed++; }
+  }
+  const have = readCalendar_();
+  const add = DEFAULT_CALENDAR.filter(function (row) { return !have[row[0]]; });
+  if (add.length) {
+    const start = cal.getLastRow() + 1;
+    cal.getRange(start, 1, add.length, 1).setNumberFormat('@');
+    cal.getRange(start, 1, add.length, 4).setValues(add);
+  }
+  const n = cal.getLastRow() - 1;
+  if (n > 1) cal.getRange(2, 1, n, 4).sort(1);
+  return { removed: removed, added: add.length, total: n };
+}
+
+function menuSyncCalendar() {
+  const r = syncCalendar_();
+  SpreadsheetApp.getUi().alert('行事曆已更新（' + CALENDAR_SOURCE + '）。\n刪除舊範本 ' + r.removed + ' 列、新增 ' + r.added + ' 天，共 ' + r.total + ' 天。\n已存在的日期沒有更動。');
 }
 
 function menuSetPersonnelEmail() {
