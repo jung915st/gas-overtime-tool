@@ -26,7 +26,7 @@ export CLASP_WORKDIR="$PWD"
 "$CLASP" show-file-status
 case "$MODE" in
   --push|--deploy)
-    "$CLASP" push
+    "$CLASP" push --force   # non-interactive: clasp otherwise skips when appsscript.json changed
     echo "pushed $(git log -1 --format='%h %s')"
     ;;
   "") echo "dry run only - run with --push or --deploy to upload" ;;
